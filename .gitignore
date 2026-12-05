@@ -1,2 +1,7 @@
 data/
 .idea/
+readWM/wmdata.*
+readWM/readWM.log
+__pycache__/
+readWM/readWM.lock
+readWM/heartbeat

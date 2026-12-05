@@ -1,34 +1,33 @@
 #!/bin/bash
 #
-# This script executes the upload to the progress database on imac.
+# Uploads finished water meter files to Postgres and sends a heartbeat.
+# Runs in an endless loop (systemd: watermeter-upload.service).
 #
-# It runs in an endless loop, until killed.
+# The reader closes a file at most 5 minutes after its first pulse. This loop
+# checks every minute, and runs the uploader when there is a file or when the
+# last run is 5 minutes ago (heartbeat). Python is not started more often than
+# that, to keep the single-core B+ free for the sampler.
 #
-#
-SLEEP=3600 # check every hour if there is any work to do
-#SLEEP=10
-#
+SLEEP=60
+HEARTBEAT=300
 DATADIR=/home/pi/Programming/WaterMeter/data
-#
+UPLOADER=/home/pi/Programming/WaterMeter/processData/processWMdata.py
 
-if [ $(pidof -x uploadData.sh| wc -w) -gt 2 ]; then 
-    echo "More than 1"
+if [ $(pidof -x uploadData.sh | wc -w) -gt 2 ]; then
+    echo "uploadData.sh is already running"
     exit 1
 fi
 
-while [ 1 ]; do
-        # check if there is a wmdata file in the DATADIR
-        LSCNT=`ls ${DATADIR}/*| grep wmdata | wc -l`
-        printf "\r%s" "`date` : WMdata file count : ${LSCNT} "
-        if [ ${LSCNT} -gt 0 ]; then
-		echo ""
-                sleep 5 # to prevent race condition of processing a file still being moved
-                python3 /home/pi/Programming/WaterMeter/processData/processWMdata.py
-                if [ $? -eq 0 ]; then
-                        echo success
-                fi
+LAST=0
+while true; do
+    NOW=$(date +%s)
+    if compgen -G "${DATADIR}/wmdata.*" > /dev/null || [ $((NOW - LAST)) -ge ${HEARTBEAT} ]; then
+        LAST=${NOW}
+        if python3 "${UPLOADER}" --dir "${DATADIR}"; then
+            echo "[$(date)] upload ok"
+        else
+            echo "[$(date)] upload FAILED, files kept for the next run"
         fi
-	# echo "[`date`] sleeping.."
-        sleep ${SLEEP}
+    fi
+    sleep ${SLEEP}
 done
-

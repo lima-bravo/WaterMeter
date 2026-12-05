@@ -30,8 +30,8 @@ try:
         database='sensordata',
         host='localhost',
         port=5432,
-        user='sensor_main',
-        password='SuperSensor'
+        user='sensor_main'
+        # password from ~/.pgpass or PGPASSWORD
     )
     cursor=db.cursor()
 

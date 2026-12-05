@@ -1,0 +1,14 @@
+[Unit]
+Description=Water meter uploader (files to Postgres, heartbeat)
+After=network-online.target watermeter-reader.service
+Wants=network-online.target
+
+[Service]
+User=pi
+# ~/.pgpass of user pi holds the database password
+ExecStart=/home/pi/Programming/WaterMeter/processData/uploadData.sh
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
