@@ -1,34 +1,28 @@
 #!/bin/bash
 #
-# This script executes the upload to the progress database on imac.
+# Uploads finished water meter files to Postgres. Runs in an endless loop
+# (started from bin/watermeter.screenrc).
 #
-# It runs in an endless loop, until killed.
+# The reader closes a file at most MAX_FILE_SECONDS (5 min) after its first
+# pulse, so checking every minute keeps the database within ~6 min of the meter.
+# Python only starts when there is a file, to keep CPU free for the sampler.
 #
-#
-SLEEP=3600 # check every hour if there is any work to do
-#SLEEP=10
-#
+SLEEP=60
 DATADIR=/home/pi/Programming/WaterMeter/data
-#
+UPLOADER=/home/pi/Programming/WaterMeter/processData/processWMdata.py
 
-if [ $(pidof -x uploadData.sh| wc -w) -gt 2 ]; then 
-    echo "More than 1"
+if [ $(pidof -x uploadData.sh | wc -w) -gt 2 ]; then
+    echo "uploadData.sh is already running"
     exit 1
 fi
 
-while [ 1 ]; do
-        # check if there is a wmdata file in the DATADIR
-        LSCNT=`ls ${DATADIR}/*| grep wmdata | wc -l`
-        printf "\r%s" "`date` : WMdata file count : ${LSCNT} "
-        if [ ${LSCNT} -gt 0 ]; then
-		echo ""
-                sleep 5 # to prevent race condition of processing a file still being moved
-                python3 /home/pi/Programming/WaterMeter/processData/processWMdata.py
-                if [ $? -eq 0 ]; then
-                        echo success
-                fi
+while true; do
+    if compgen -G "${DATADIR}/wmdata.*" > /dev/null; then
+        if python3 "${UPLOADER}" --dir "${DATADIR}"; then
+            echo "[$(date)] upload ok"
+        else
+            echo "[$(date)] upload FAILED, files kept for the next run"
         fi
-	# echo "[`date`] sleeping.."
-        sleep ${SLEEP}
+    fi
+    sleep ${SLEEP}
 done
-
