@@ -128,6 +128,13 @@ class StoreTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             wm.MeterStore(self.work).recover()
 
+    def test_second_reader_is_refused(self):
+        first = wm.acquire_lock(self.work)
+        self.assertIsNotNone(first)
+        self.assertIsNone(wm.acquire_lock(self.work))
+        first.close()
+        self.assertIsNotNone(wm.acquire_lock(self.work))
+
     def test_correction(self):
         store = wm.MeterStore(self.work)
         self.assertIsNone(store.read_correction())
@@ -218,6 +225,20 @@ class MeterTest(unittest.TestCase):
         self.run_samples(meter, [0] * 1100)
         self.assertEqual(meter.litres, 1300000)
         self.assertEqual(store.last_valid("wmdata.0")[1], 1300000)
+
+    def test_heartbeat_written_every_interval(self):
+        store = wm.MeterStore(self.work)
+        meter = wm.Meter(store, 1234567, lambda: self.pin, self.clock)
+        hb = os.path.join(self.work, wm.HEARTBEAT_FILE)
+        self.run_samples(meter, [0])
+        with open(hb) as fh:
+            first = fh.read().split()
+        self.assertEqual(first[1], "1234.567")
+        self.run_samples(meter, [0] * int(wm.HEARTBEAT_SECONDS / wm.SAMPLE_INTERVAL + 10))
+        with open(hb) as fh:
+            second = fh.read().split()
+        self.assertGreaterEqual(float(second[0]) - float(first[0]), wm.HEARTBEAT_SECONDS)
+        self.assertEqual(store.data_files(), [store.filename])  # heartbeat is not data
 
 
 if __name__ == "__main__":

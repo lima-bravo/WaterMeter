@@ -1,0 +1,21 @@
+[Unit]
+Description=Water meter reader (GPIO pulse counter)
+After=network-online.target time-sync.target
+Wants=network-online.target
+
+[Service]
+User=pi
+WorkingDirectory=/home/pi/Programming/WaterMeter/readWM
+# up to 3 minutes for NTP; after that start anyway
+ExecStartPre=/home/pi/Programming/WaterMeter/bin/waitForClock.sh 180
+TimeoutStartSec=240
+# Same command line as bin/readWM.sh, so its "already running" check sees it
+ExecStart=/usr/bin/python3 -u ./readWaterMeter.py
+Restart=always
+RestartSec=2
+# SIGTERM makes the reader close its file and write the checkpoint
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

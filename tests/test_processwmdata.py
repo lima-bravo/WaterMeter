@@ -82,12 +82,38 @@ class UploadTest(unittest.TestCase):
         self.write("wmdata.300", "300 1.002\n")
         self.write("wmdata.correct", "0 5\n")
         conn = FakeConn(fail_on=200.0)
-        with mock.patch.object(up, "connect", return_value=conn):
+        with mock.patch.object(up, "connect", return_value=conn), \
+                mock.patch.object(up, "table_exists", return_value=True):
             with self.assertRaises(up.psycopg2.Error):
-                up.upload(self.dir)
-        self.assertEqual(conn.committed, [(100.0, "1.0000")])
+                up.upload(self.dir, "/nonexistent")
+        # written to both tables, in one transaction
+        self.assertEqual(conn.committed, [(100.0, "1.0000")] * 2)
         self.assertEqual(sorted(os.listdir(self.dir)),
                          ["wmdata.200", "wmdata.300", "wmdata.correct", "wmproc.100"])
+
+    def test_without_utc_table_only_old_table(self):
+        self.write("wmdata.100", "100 1.000\n")
+        conn = FakeConn()
+        with mock.patch.object(up, "connect", return_value=conn), \
+                mock.patch.object(up, "table_exists", return_value=False), \
+                mock.patch.object(up, "send_heartbeat") as hb:
+            up.upload(self.dir, "/nonexistent")
+        self.assertEqual(conn.committed, [(100.0, "1.0000")])
+        hb.assert_not_called()
+
+    def test_heartbeat_sent_even_without_files(self):
+        conn = FakeConn()
+        with mock.patch.object(up, "connect", return_value=conn), \
+                mock.patch.object(up, "table_exists", return_value=True), \
+                mock.patch.object(up, "send_heartbeat") as hb:
+            up.upload(self.dir, "/some/heartbeat")
+        hb.assert_called_once_with(conn, "/some/heartbeat")
+
+    def test_read_heartbeat(self):
+        self.write("heartbeat", "1700000000.500 1268.465\n")
+        self.assertEqual(up.read_heartbeat(os.path.join(self.dir, "heartbeat")),
+                         (1700000000.5, "1268.4650"))
+        self.assertEqual(up.read_heartbeat(os.path.join(self.dir, "missing")), (None, None))
 
     def test_main_exit_code(self):
         self.write("wmdata.100", "100 1.000\n")

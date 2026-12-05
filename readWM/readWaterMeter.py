@@ -18,6 +18,7 @@
 # 20251205        : cleanup; fsync and atomic checkpoint; time-based file
 #                   rotation for near-real-time upload; testable structure
 #
+import fcntl
 import os
 import re
 import signal
@@ -40,10 +41,16 @@ CORRECTION_PERIOD = 1001     # check for wmdata.correct about every 10 s of quie
 # This does not wait for the water to stop, so a running leak is still uploaded.
 MAX_FILE_SECONDS = 300
 
+# The reader rewrites this file every HEARTBEAT_SECONDS with "unixtime m3",
+# so the uploader can tell "no water used" from "reader not running".
+HEARTBEAT_SECONDS = 300
+HEARTBEAT_FILE = "heartbeat"
+
 DATA_PREFIX = "wmdata."
 CHECKPOINT_FILE = "wmdata.0"
 CORRECTION_FILE = "wmdata.correct"
 DATA_DIR = "../data"
+LOCK_FILE = "readWM.lock"
 
 _DATA_FILE_RE = re.compile(r"^wmdata\.(\d+)$")
 
@@ -214,6 +221,13 @@ class MeterStore:
         os.replace(tmp, self.path(CHECKPOINT_FILE))
         _fsync_dir(self.workdir)
 
+    def write_heartbeat(self, litres, now):
+        """Replace the heartbeat file. Not fsync'ed: losing one is harmless."""
+        tmp = self.path(HEARTBEAT_FILE + ".tmp")
+        with open(tmp, "w") as fh:
+            fh.write("%.3f %s\n" % (now, litres_to_m3(litres)))
+        os.replace(tmp, self.path(HEARTBEAT_FILE))
+
     def read_correction(self):
         """Return litres from wmdata.correct, or None. A valid file is
         removed; an invalid one is renamed to wmdata.correct.bad."""
@@ -293,6 +307,7 @@ class Meter:
         self.clock = clock
         self.debouncer = Debouncer(read_pin())
         self.cycles = 0
+        self.last_heartbeat = None
         self.store.open_new(self.clock())
 
     def step(self):
@@ -307,10 +322,15 @@ class Meter:
                 log("Tick detected %s" % litres_to_m3(self.litres))
             self.cycles = 0
 
-        if self.store.due_for_rotation(self.clock()):
+        now = self.clock()
+        if self.last_heartbeat is None or now - self.last_heartbeat >= HEARTBEAT_SECONDS:
+            self.store.write_heartbeat(self.litres, now)
+            self.last_heartbeat = now
+
+        if self.store.due_for_rotation(now):
             log("Rotating %s with %d pulses" % (self.store.filename, self.store.pulses))
             self.store.close_current()
-            self.store.open_new(self.clock())
+            self.store.open_new(now)
 
         if self.cycles == CHECKPOINT_CYCLES:
             self.store.write_checkpoint(self.litres)
@@ -327,7 +347,25 @@ class Meter:
         self.store.write_checkpoint(self.litres)
 
 
+def acquire_lock(workdir="."):
+    """Return an open, exclusively locked file, or None if another reader holds
+    it. Two readers on the same files would corrupt the counter. The kernel
+    drops the lock when the process ends, however it ends."""
+    fh = open(os.path.join(workdir, LOCK_FILE), "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    return fh
+
+
 def main():
+    lock = acquire_lock()
+    if lock is None:
+        log("Another readWaterMeter.py is already running here; exiting")
+        sys.exit(1)
+
     import RPi.GPIO as GPIO  # only on the Pi, so the rest can be tested anywhere
 
     # a normal shutdown (SIGTERM) should save state like Ctrl-C does

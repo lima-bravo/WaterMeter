@@ -9,9 +9,20 @@
 #
 # Inserts use ON CONFLICT DO NOTHING, so re-running a file is harmless.
 #
+# Two destinations, written in the same transaction:
+#   water        the original table, ts timestamp (local time of the DB session)
+#   meter.water  ts timestamptz: the exact UTC instant, no time zone ambiguity
+# meter.water and meter.heartbeat are created by sql/meter_schema.sql. Until
+# that has been run, only the original table is written and a warning is shown.
+#
+# Every run also records a heartbeat in meter.heartbeat: when the uploader ran,
+# and the reader's own last heartbeat (readWM/heartbeat), so a monitor can tell
+# "no water used" from "reader down" or "uploader down".
+#
 # Usage:
 #   processWMdata.py                 upload new wmdata.* files and rename them
 #   processWMdata.py --reprocess DIR re-insert all wm* files in DIR, no renames
+#                                    (also backfills meter.water from the archive)
 #
 # Connection settings come from the standard libpq environment variables
 # (PGHOST, PGPORT, PGDATABASE, PGUSER, PGPASSWORD) with the defaults below.
@@ -27,7 +38,12 @@ import psycopg2
 from psycopg2 import sql
 
 DEFAULT_DIR = "/home/pi/Programming/WaterMeter/data/"
+DEFAULT_HEARTBEAT = "/home/pi/Programming/WaterMeter/readWM/heartbeat"
 TABLE = "water"
+SCHEMA = os.environ.get("WM_SCHEMA", "meter")
+UTC_TABLE = "water"
+HEARTBEAT_TABLE = "heartbeat"
+SOURCE = "watermeter"
 DEFAULTS = {"host": "postgres", "port": "5432", "dbname": "sensordata", "user": "sensor_main"}
 _ENV = {"host": "PGHOST", "port": "PGPORT", "dbname": "PGDATABASE", "user": "PGUSER"}
 
@@ -57,18 +73,56 @@ def parse_file(path):
     return rows
 
 
-def insert_rows(conn, rows):
-    """Insert in one transaction. Returns rows actually added. Raises on error."""
+def table_exists(conn, table):
+    with conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT to_regclass(%s)", ("%s.%s" % (SCHEMA, table),))
+            found = cur.fetchone()[0] is not None
+    if not found:
+        print("Warning: %s.%s does not exist yet; run sql/meter_schema.sql" % (SCHEMA, table))
+    return found
+
+
+def insert_rows(conn, rows, utc_table=False):
+    """Insert in one transaction, into water and, if utc_table, meter.water.
+    Returns (rows added to water, rows added to meter.water). Raises on error."""
     query = sql.SQL(
         "INSERT INTO {} VALUES (to_timestamp(%s), %s) ON CONFLICT (ts) DO NOTHING"
-    ).format(sql.Identifier(TABLE))
-    added = 0
+    )
+    old = query.format(sql.Identifier(TABLE))
+    new = query.format(sql.Identifier(SCHEMA, UTC_TABLE))
+    added = added_utc = 0
     with conn:  # commit on success, rollback on exception
         with conn.cursor() as cur:
             for row in rows:
-                cur.execute(query, row)
+                cur.execute(old, row)
                 added += cur.rowcount
-    return added
+                if utc_table:
+                    cur.execute(new, row)
+                    added_utc += cur.rowcount
+    return added, added_utc
+
+
+def read_heartbeat(path):
+    """Return (unixtime, m3_text) from the reader's heartbeat file, or (None, None)."""
+    try:
+        with open(path) as fh:
+            ts, val = fh.read().split()
+        return float(ts), "%.4f" % float(val)
+    except (OSError, ValueError) as e:
+        print("No usable reader heartbeat in %s: %s" % (path, e))
+        return None, None
+
+
+def send_heartbeat(conn, path):
+    reader_ts, val = read_heartbeat(path)
+    query = sql.SQL(
+        "INSERT INTO {} (source, ts, reader_ts, val) "
+        "VALUES (%s, now(), to_timestamp(%s), %s)"
+    ).format(sql.Identifier(SCHEMA, HEARTBEAT_TABLE))
+    with conn:
+        with conn.cursor() as cur:
+            cur.execute(query, (SOURCE, reader_ts, val))
 
 
 def files_in(directory, pattern):
@@ -80,18 +134,20 @@ def files_in(directory, pattern):
     return [os.path.join(directory, name) for _, name in sorted(found)]
 
 
-def upload(directory):
+def upload(directory, heartbeat_path):
     files = files_in(directory, _NEW_RE)
-    if not files:
-        return
     conn = connect()
     try:
+        utc = table_exists(conn, UTC_TABLE)
         for path in files:
             rows = parse_file(path)
-            added = insert_rows(conn, rows) if rows else 0
+            added, added_utc = insert_rows(conn, rows, utc) if rows else (0, 0)
             done = os.path.join(directory, "wmproc." + os.path.basename(path)[len("wmdata."):])
             os.rename(path, done)
-            print("%s: %d lines, %d added" % (os.path.basename(path), len(rows), added))
+            print("%s: %d lines, %d added, %d added to %s.%s"
+                  % (os.path.basename(path), len(rows), added, added_utc, SCHEMA, UTC_TABLE))
+        if table_exists(conn, HEARTBEAT_TABLE):
+            send_heartbeat(conn, heartbeat_path)
     finally:
         conn.close()
 
@@ -99,12 +155,14 @@ def upload(directory):
 def reprocess(directory):
     conn = connect()
     try:
+        utc = table_exists(conn, UTC_TABLE)
         for path in files_in(directory, _ANY_RE):
             rows = parse_file(path)
             if rows:
-                added = insert_rows(conn, rows)
-                if added:
-                    print("%s - Total %d , Added %d" % (path, len(rows), added))
+                added, added_utc = insert_rows(conn, rows, utc)
+                if added or added_utc:
+                    print("%s - Total %d , Added %d, added to %s.%s %d"
+                          % (path, len(rows), added, SCHEMA, UTC_TABLE, added_utc))
     finally:
         conn.close()
 
@@ -114,12 +172,14 @@ def main():
     parser.add_argument("--reprocess", metavar="DIR",
                         help="re-insert all wmdata.*/wmproc.* files in DIR without renaming")
     parser.add_argument("--dir", default=DEFAULT_DIR, help="data directory (default %(default)s)")
+    parser.add_argument("--heartbeat-file", default=DEFAULT_HEARTBEAT,
+                        help="reader heartbeat file (default %(default)s)")
     args = parser.parse_args()
     try:
         if args.reprocess:
             reprocess(args.reprocess)
         else:
-            upload(args.dir)
+            upload(args.dir, args.heartbeat_file)
     except (psycopg2.Error, OSError) as e:
         print("Upload failed, will retry next run: %s" % e)
         return 1
